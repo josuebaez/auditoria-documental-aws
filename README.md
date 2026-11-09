@@ -10,7 +10,7 @@ complementos, recibos, actas…) y entrega un **Excel de auditoría listo para c
 cada hallazgo, su página, su cita textual, la acción correctiva y una captura.
 
 Basta con **subir los PDF a una carpeta de Google Drive**: un vigía en la PC de la oficina los
-detecta, la nube los revisa con un motor de reglas y con inteligencia artificial (Claude en
+detecta, la nube los revisa con reglas propias y con inteligencia artificial (Claude en
 Amazon Bedrock), y el Excel vuelve a la misma carpeta de Drive.
 
 ![Panel de monitoreo (datos de ejemplo)](docs/img/panel.png)
@@ -21,12 +21,12 @@ Amazon Bedrock), y el Excel vuelve a la misma carpeta de Drive.
 
 | | |
 |---|---|
-| **Primera revisión (Motor)** | Reglas deterministas: forma del expediente, cuentas contra la factura, folios sin entregable, errores conocidos. Rápida y casi gratuita. |
-| **Segunda revisión (IA)** | Lo que necesita criterio: redacción, coherencia con el concepto facturado, evidencia genérica, imágenes y diagramas. **Cada hallazgo trae una cita que se comprueba contra el PDF**; lo que no se puede comprobar se descarta. |
+| **Revisión determinista** | Código propio con los criterios del catálogo: forma del expediente, cuentas e IVA contra la Gobernanza, fechas, datos cruzados, títulos copiados del CFDI, patrones fijos. Gratuita. (El Motor ya no participa; se puede reactivar con `usar_motor: true`.) |
+| **Revisión con IA** | Claude lee cada folio completo y revisa lo que necesita criterio: redacción, coherencia con el concepto facturado, evidencia genérica, imágenes y diagramas. **Cada hallazgo trae una cita que se comprueba contra el PDF**; lo que no se puede comprobar se descarta. |
 | **Contraste con la Gobernanza** | Cada PDF se liga a su factura (proveedor + folio) en el Excel de Gobernanza del cliente: la auditoría compara contra el registro oficial, no contra quien generó el documento. |
-| **Imágenes y firmas por código** | Imágenes repetidas en todo el lote, firmas repetidas o encimadas. Sin costo de IA. |
+| **Página, imágenes y logos por código** | Texto o tablas fuera de la hoja, textos encimados, imágenes repetidas en el lote, firmas repetidas o encimadas, y logo de otro proveedor del cliente (logos fuente en `<cliente>/_LOGOS`). Sin costo de IA. |
 | **Versiones** | Solo se vuelve a revisar lo que cambió; lo no corregido se arrastra; las copias exactas se pagan una vez. |
-| **Excel oficial y de revisión** | Hallazgos con acción correctiva y captura, masivos, folios, control de falsos positivos, comparativo entre versiones. |
+| **Excel oficial y de revisión** | Hallazgos con acción correctiva y captura (con recuadro rojo sobre la cita), masivos, folios, control de falsos positivos, comparativo entre versiones. |
 | **Vigía de Drive** | Detecta lo que se sube, espera a que termine de sincronizar, junta documentos para ahorrar y avanza cada lote solo. Avisos de Windows. |
 | **Empresas nuevas** | Una carpeta nueva se audita de inmediato como empresa provisional, y se da de alta oficialmente con una sola confirmación (s/n). |
 | **Control de gasto** | Límite diario y mensual por empresa, freno antes de mandar a la IA, presupuestos de AWS con corte automático. |

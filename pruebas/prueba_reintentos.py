@@ -289,3 +289,188 @@ def test_nombre_de_trabajo():
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
+
+
+# ------------------------------------------------- cuota de llamadas por minuto
+def test_turno_reparte_la_cuota_por_minuto(nube, monkeypatch):
+    """La cuota es de la cuenta: el contador del minuto lo comparten todas las máquinas."""
+    import auditor.nube as NB
+    reloj = {"t": 6000.0}
+    esperas = []
+    monkeypatch.setattr(NB.time, "time", lambda: reloj["t"])
+    monkeypatch.setattr(NB.time, "sleep", lambda s: (esperas.append(s), reloj.update(t=reloj["t"] + s)))
+    nube.cfg.llamadas_minuto = 2
+    for _ in range(3):
+        nube.turno_modelo()
+    assert len(esperas) == 1 and int(reloj["t"] // 60) == 101   # la tercera pasó al minuto siguiente
+
+
+def test_saturada_se_repite_sin_cobrar_y_otro_error_no(nube, tmp_path, monkeypatch):
+    monkeypatch.setattr(capa2.time, "sleep", lambda s: None)
+    rechazos = {"n": 2}
+    normal = nube.bedrock_rt.invoke_model
+
+    def saturada(**k):
+        if rechazos["n"]:
+            rechazos["n"] -= 1
+            raise Exception("An error occurred (ThrottlingException) when calling the InvokeModel operation")
+        return normal(**k)
+
+    nube.bedrock_rt.invoke_model = saturada
+    _preparar(nube, 1)
+    _enviar(nube, _tarea(), tmp_path)
+    assert nube.bedrock_rt.llamadas == 1 and rechazos["n"] == 0  # dos rechazos y luego la respuesta
+
+    def falla(**_):
+        nube.bedrock_rt.llamadas += 1
+        raise Exception("ValidationException: el mensaje es inválido")
+
+    nube.bedrock_rt.invoke_model = falla
+    _enviar(nube, _tarea("enviar-L1-v01-222"), tmp_path)
+    assert nube.bedrock_rt.llamadas == 2                          # un solo intento: pudo cobrarse
+
+
+def _salida(nube: Nube, tarea: dict) -> list:
+    key = capa2._salida_bajo_demanda(nube, {"lote": LOTE, "version": VER}, tarea["task_id"])
+    return [json.loads(x) for x in nube.s3.get_object(Bucket=BUCKET, Key=key)["Body"].read().decode().splitlines() if x]
+
+
+def test_tarea_que_muere_no_pierde_lo_pagado(nube, tmp_path):
+    """El trabajo muere antes de juntar las respuestas: el reintento no vuelve a pagar las ya recibidas."""
+    _preparar(nube, 5)
+    normal, vivas = nube.bedrock_rt.invoke_model, {"n": 3}
+
+    def muere(**k):
+        if not vivas["n"]:
+            raise SystemExit("Batch mató la tarea por tiempo")
+        vivas["n"] -= 1
+        return normal(**k)
+
+    nube.bedrock_rt.invoke_model = muere
+    with pytest.raises(SystemExit):
+        _enviar(nube, _tarea(), tmp_path)
+    assert nube.bedrock_rt.llamadas == 3
+    nube.bedrock_rt.invoke_model = normal
+    _enviar(nube, _tarea(), tmp_path)
+    assert nube.bedrock_rt.llamadas == 5                          # solo las 2 que faltaban
+    assert all("modelOutput" in r for r in _salida(nube, _tarea()))
+
+
+def test_tope_diario_deja_pendientes_sin_insistir(nube, tmp_path, monkeypatch):
+    monkeypatch.setattr(capa2.time, "sleep", lambda s: None)
+    _preparar(nube, 30)
+
+    def agotada(**_):
+        nube.bedrock_rt.llamadas += 1
+        raise Exception("An error occurred (ThrottlingException) when calling the InvokeModel operation "
+                        "(reached max retries: 0): Too many tokens per day, please wait before trying again.")
+
+    nube.bedrock_rt.invoke_model = agotada
+    _enviar(nube, _tarea(), tmp_path)
+    assert nube.bedrock_rt.llamadas <= 8                          # a lo más las que ya iban en curso
+    salida = _salida(nube, _tarea())
+    assert len(salida) == 30 and all("error" in r for r in salida)
+    assert not nube.listar(capa2._salida_bajo_demanda(nube, {"lote": LOTE, "version": VER}, "enviar-L1-v01-111")
+                           + ".partes/")                         # rechazadas: nada que conservar
+
+
+def test_sin_tiempo_cierra_con_pendientes(nube, tmp_path, monkeypatch):
+    monkeypatch.setattr(capa2, "ENVIO_MAX_MINUTOS", -1)
+    _preparar(nube, 4)
+    _enviar(nube, _tarea(), tmp_path)
+    assert nube.bedrock_rt.llamadas == 0
+    assert all("se acabó el tiempo" in r["error"]["errorMessage"] for r in _salida(nube, _tarea()))
+
+
+# ------------------------------------------------------ escalamiento de modelos
+class RuntimePorModelo(RuntimeSimulado):
+    def __init__(self):
+        super().__init__()
+        self.modelos = []
+
+    def invoke_model(self, modelId, **k):
+        self.modelos.append(modelId)
+        return super().invoke_model(**k)
+
+
+def _perfil_escalamiento(monkeypatch, muestra: float):
+    from auditor import perfil as PF
+    datos = json.loads(json.dumps(PF.cargar("general-escalamiento@2026-11-06").datos))
+    datos["escalamiento"]["muestra_control"] = muestra
+    monkeypatch.setattr(PF, "_ACTIVO", PF.Perfil(datos))
+    return datos["escalamiento"]
+
+
+def _preparar_con_mensaje(nube: Nube, registros: int) -> None:
+    m = {"lote": LOTE, "version": VER}
+    lineas, mapa = [], {}
+    for i in range(registros):
+        rid = f"r{i:05d}"
+        lineas.append(json.dumps({"recordId": rid, "modelInput": {
+            "messages": [{"role": "user", "content": [{"type": "text", "text": f"ARCHIVO: doc{i}.pdf"}]}]}}))
+        mapa[rid] = {"archivo": f"doc{i}.pdf", "sha256": rid, "tokens_estimados": 1000}
+    nube.escribir_bytes(f"{capa2._pref_bedrock(m, 'entrada')}/t1.jsonl", ("\n".join(lineas) + "\n").encode())
+    nube.escribir_json(f"{capa2._pref_bedrock(m, 'mapas')}/t1.json", mapa)
+
+
+def _cola(nube: Nube) -> list:
+    msgs = nube.sqs.receive_message(QueueUrl=nube.cfg.cola_tareas, MaxNumberOfMessages=10).get("Messages", [])
+    return [json.loads(x["Body"]) for x in msgs]
+
+
+def test_escalamiento_segunda_opinion_y_luego_consolida(nube, tmp_path, monkeypatch):
+    esc = _perfil_escalamiento(monkeypatch, muestra=1.0)      # todos los folios suben
+    nube.bedrock_rt = RuntimePorModelo()
+    _preparar_con_mensaje(nube, 3)
+    _enviar(nube, _tarea(), tmp_path)
+    assert nube.bedrock_rt.modelos == [esc["rapido"]["modelo"]] * 3
+    tareas = _cola(nube)
+    assert [t["tipo"] for t in tareas] == ["capa2_enviar"] and tareas[0]["escalada"]  # aún no consolida
+    _enviar(nube, tareas[0], tmp_path)
+    assert nube.bedrock_rt.modelos[3:] == [esc["profundo"]["modelo"]] * 3
+    entrada = nube.s3.get_object(Bucket=BUCKET, Key=tareas[0]["entrada"])["Body"].read().decode()
+    assert "SEGUNDA OPINIÓN" in entrada
+    assert [t["tipo"] for t in _cola(nube)] == ["consolidar"]
+    _enviar(nube, tareas[0], tmp_path)                        # reintento: ni paga ni consolida otra vez
+    assert len(nube.bedrock_rt.modelos) == 6 and _cola(nube) == []
+
+
+def test_escalamiento_sin_dudas_consolida_directo(nube, tmp_path, monkeypatch):
+    esc = _perfil_escalamiento(monkeypatch, muestra=0.0)
+    nube.bedrock_rt = RuntimePorModelo()
+    _preparar_con_mensaje(nube, 3)
+    _enviar(nube, _tarea(), tmp_path)
+    assert set(nube.bedrock_rt.modelos) == {esc["rapido"]["modelo"]}
+    assert [t["tipo"] for t in _cola(nube)] == ["consolidar"]
+
+
+def test_motivo_para_escalar():
+    esc = {"puntos_dificiles": [26, 38], "muestra_control": 0}
+    assert capa2._motivo_escalar(esc, "r1", []) == ""
+    assert "confianza" in capa2._motivo_escalar(esc, "r1", [{"punto": 25, "confianza": "media"}])
+    assert "confianza" in capa2._motivo_escalar(esc, "r1", [{"punto": 25}])           # sin calificar = dudoso
+    assert "26" in capa2._motivo_escalar(esc, "r1", [{"punto": 26, "confianza": "alta"}])
+    assert capa2._motivo_escalar(esc, "r1", [{"punto": 25, "confianza": "Alta"}]) == ""
+
+
+def test_escalamiento_parcial_no_deja_pendientes_a_los_que_no_subieron(nube, tmp_path, monkeypatch):
+    _perfil_escalamiento(monkeypatch, muestra=0.5)
+    nube.bedrock_rt = RuntimePorModelo()
+    _preparar_con_mensaje(nube, 10)
+    _enviar(nube, _tarea(), tmp_path)
+    t2 = _cola(nube)[0]
+    subieron = len(nube.s3.get_object(Bucket=BUCKET, Key=t2["entrada"])["Body"].read().decode().splitlines())
+    assert 0 < subieron < 10
+    _enviar(nube, t2, tmp_path)
+    errores = [o["Key"] for o in nube.listar(f"resultados/{LOTE}/{VER}/") if "/errores/" in o["Key"]]
+    assert errores and all(nube.leer_json(k) == [] for k in errores)
+
+
+def test_perfil_con_modelo_unico(nube, tmp_path, monkeypatch):
+    from auditor import perfil as PF
+    monkeypatch.setattr(PF, "_ACTIVO", PF.cargar("general-opus@2026-11-06"))
+    nube.bedrock_rt = RuntimePorModelo()
+    _preparar_con_mensaje(nube, 2)
+    _enviar(nube, _tarea(), tmp_path)
+    assert nube.bedrock_rt.modelos == ["global.anthropic.claude-opus-4-6-v1"] * 2
+    assert [t["tipo"] for t in _cola(nube)] == ["consolidar"]

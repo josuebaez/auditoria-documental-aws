@@ -4,7 +4,8 @@ Tres tareas encadenadas:
 
   capa2_preparar  (una por grupo de PDF)  extrae texto, quita boilerplate,
                   aplica reglas deterministas (pto 41), renderiza solo las
-                  páginas visuales nuevas y escribe los registros JSONL.
+                  páginas visuales nuevas y escribe los registros JSONL
+                  (uno por folio, con todos sus archivos).
   capa2_enviar    (una por lote/versión)  junta los registros y crea los
                   trabajos de inferencia por lotes de Bedrock (o llama bajo
                   demanda si son menos del mínimo de la cuota).
@@ -23,12 +24,15 @@ import hashlib
 import json
 import math
 import re
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import extraccion as EX
 from . import fuentes as FU
+from . import geometria as GEO
 from . import imagenes as IM
 from .nube import Nube
 from .perfil import P
@@ -36,6 +40,9 @@ from .paquete import PaqueteRechazado, materializar, prefijo_capa2, prefijo_resu
 from .referencias import Referencias
 
 TOKENS_POR_IMAGEN = 1500
+SATURADA_INTENTOS = 20  # rechazos por saturación (gratuitos) que se toleran por llamada
+TOPE_DIARIO = "tokens per day"  # Bedrock agotó el cupo diario de la cuenta: no tiene caso insistir hoy
+ENVIO_MAX_MINUTOS = 200  # el trabajo de Batch muere a las 4 h; se cierra antes con lo que haya
 CHARS_POR_TOKEN = 3.5
 
 
@@ -54,6 +61,27 @@ def costo_usd(precios: Dict[str, float], tok_in: int, tok_out: int, tok_cache: i
     return usd * (precios.get("descuento_lotes", 0.5) if lotes else 1.0)
 
 
+def _escalamiento() -> Dict[str, Any]:
+    """Escalamiento de modelos del perfil (vacío si no está activo): un modelo rápido revisa todos
+    los folios y uno profundo da la segunda opinión solo en los que lo ameritan."""
+    e = P().get("escalamiento") or {}
+    return e if e.get("activo") else {}
+
+
+def _modelo(nube: Nube, tarea: Dict[str, Any]) -> Tuple[str, Dict[str, float], int]:
+    """Modelo, precios y llamadas por minuto de la tarea: con escalamiento, el rápido en la primera
+    revisión y el profundo en la segunda (tarea «escalada»); sin él, el de la configuración."""
+    esc = _escalamiento()
+    if not esc:
+        n = P().get("modelo_unico")  # un perfil puede fijar otro modelo para toda la revisión
+        if not n:
+            return nube.cfg.modelo_id, nube.cfg.precios, nube.cfg.llamadas_minuto
+    else:
+        n = esc["profundo" if tarea.get("escalada") else "rapido"]
+    return (n["modelo"], {**nube.cfg.precios, **(n.get("precios") or {})},
+            int(n.get("llamadas_minuto", nube.cfg.llamadas_minuto)))
+
+
 def _pref_bedrock(m: Dict[str, Any], carpeta: str, intento: Optional[str] = None) -> str:
     """Carpeta temporal (7 días) de los envíos a Claude: una por intento, salvo los textos (por contenido)."""
     base = f"bedrock/{carpeta}/{m['lote']}/{m['version']}"
@@ -68,7 +96,7 @@ def _nombre_job(cliente: str, lote: str, version: str, corrida: str, n: int) -> 
     return base[:63 - len(fin)].rstrip("-") + fin
 
 
-def _crear_job(nube: Nube, nombre: str, key_in: str, salida: str, lote: str) -> str:
+def _crear_job(nube: Nube, nombre: str, key_in: str, salida: str, lote: str, modelo: str) -> str:
     """Crea el trabajo por lotes una sola vez. Si la tarea murió entre crearlo en Bedrock y
     registrarlo en la tabla, el reintento lo encuentra por nombre en vez de crear otro (y cobrar
     otra vez). clientRequestToken cubre además dos intentos simultáneos."""
@@ -77,7 +105,7 @@ def _crear_job(nube: Nube, nombre: str, key_in: str, salida: str, lote: str) -> 
         if j.get("jobName") == nombre:
             return j["jobArn"]
     return nube.bedrock.create_model_invocation_job(
-        jobName=nombre, roleArn=nube.cfg.bedrock_rol_arn, modelId=nube.cfg.modelo_id,
+        jobName=nombre, roleArn=nube.cfg.bedrock_rol_arn, modelId=modelo,
         clientRequestToken=nombre,
         inputDataConfig={"s3InputDataConfig": {"s3Uri": f"s3://{nube.cfg.bucket}/{key_in}",
                                                "s3InputFormat": "JSONL"}},
@@ -85,6 +113,29 @@ def _crear_job(nube: Nube, nombre: str, key_in: str, salida: str, lote: str) -> 
         timeoutDurationInHours=72,
         tags=[{"key": "Cliente", "value": nube.cfg.cliente}, {"key": "Lote", "value": lote[:200]}],
     )["jobArn"]
+
+
+def _docs(info: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Documentos de un registro del mapa: uno por folio con todos sus archivos, o uno solo
+    (formato anterior, respuestas guardadas antes del cambio)."""
+    return info["documentos"] if "documentos" in info else ([info] if info else [])
+
+
+def _doc_de(nombre: Any, docs: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """A qué archivo del folio pertenece un hallazgo, por el «archivo» que escribió Claude."""
+    if len(docs) == 1:
+        return docs[0]
+    n = str(nombre or "").strip().lower()
+    if not n:
+        return None
+    for d in docs:
+        if d["archivo"].lower() == n:
+            return d
+    for d in docs:  # sin carpeta del proveedor o sin «.pdf»
+        a = d["archivo"].lower()
+        if a.rsplit("/", 1)[-1] == n.rsplit("/", 1)[-1] or Path(a).stem.rsplit("/", 1)[-1] == Path(n).stem.rsplit("/", 1)[-1]:
+            return d
+    return None
 
 
 def _avanzar_etapa(nube: Nube, m: Dict[str, Any], etapa: str, task_id: str) -> Optional[Dict[str, Any]]:
@@ -136,6 +187,45 @@ def _json_de(texto: str) -> Dict[str, Any]:
 
 
 # ----------------------------------------------------------------- preparar
+def registros_por_folio(grupos: Dict[str, List[Dict[str, Any]]], sis: str,
+                        perfil: Any) -> Tuple[List[str], Dict[str, Dict[str, Any]]]:
+    """Un registro (una llamada a Claude) por folio con todos sus archivos. `grupos`: folio →
+    [{"doc": entrada del mapa, "contenido": bloques del mensaje, "tokens": estimado}].
+    Folios con muchos archivos se parten en llamadas de hasta `max_archivos_por_llamada`; la salida
+    crece con los archivos (cada uno trae sus hallazgos y descartados) hasta un techo."""
+    tope = max(1, int(perfil.get("max_archivos_por_llamada", 6)))
+    tok_base = int(perfil.get("max_tokens_salida", 2500))
+    tok_extra = int(perfil.get("tokens_salida_por_archivo_extra", 2500))
+    tok_techo = int(perfil.get("max_tokens_salida_llamada", 16000))
+    registros: List[str] = []
+    mapa: Dict[str, Dict[str, Any]] = {}
+    for partes in grupos.values():
+        for i in range(0, len(partes), tope):
+            trozo = partes[i:i + tope]
+            docs = [p["doc"] for p in trozo]
+            # Un solo archivo conserva el id de antes (su sha): las copias exactas se siguen juntando.
+            rid = (docs[0]["sha256"][:24] if len(docs) == 1
+                   else hashlib.sha256("|".join(d["sha256"] for d in docs).encode()).hexdigest()[:24])
+            contenido: List[Dict[str, Any]] = []
+            if len(docs) > 1:
+                contenido.append({"type": "text", "text": (
+                    f"FOLIO {docs[0]['folio'] or '(sin folio)'}: {len(docs)} archivos del mismo CFDI. Revisa "
+                    f"cada uno y pon en cada hallazgo y descartado el ARCHIVO exacto al que pertenece:\n"
+                    + "\n".join(f"- {d['archivo']}" for d in docs))})
+            for p in trozo:
+                contenido += p["contenido"]
+            registros.append(json.dumps({"recordId": rid, "modelInput": {
+                "anthropic_version": "bedrock-2023-05-31",
+                "max_tokens": min(tok_techo, tok_base + tok_extra * (len(docs) - 1)),
+                "temperature": 0,
+                "system": sis,
+                "messages": [{"role": "user", "content": contenido}],
+            }}, ensure_ascii=False))
+            mapa[rid] = {"documentos": docs, "perfil": perfil.ref,
+                         "tokens_estimados": int(len(sis) / CHARS_POR_TOKEN) + sum(p["tokens"] for p in trozo)}
+    return registros, mapa
+
+
 def preparar(nube: Nube, tarea: Dict[str, Any], dir_tarea: Path) -> Dict[str, Any]:
     paq = materializar(nube, tarea["manifiesto"], tarea["archivos"], dir_tarea)
     m = paq.manifiesto
@@ -170,8 +260,6 @@ def preparar(nube: Nube, tarea: Dict[str, Any], dir_tarea: Path) -> Dict[str, An
                     vistos.setdefault(dg, []).append((archivo, int(pagina) if str(pagina).isdigit() else None))
 
     sis = sistema()
-    registros: List[str] = []
-    mapa: Dict[str, Dict[str, Any]] = {}
     reglas: List[Dict[str, Any]] = []
     # {archivo: {página: digest}}: si la IA no analiza el archivo, sus imágenes se vuelven a mandar.
     digests_nuevos: Dict[str, Dict[str, str]] = {}
@@ -180,6 +268,12 @@ def preparar(nube: Nube, tarea: Dict[str, Any], dir_tarea: Path) -> Dict[str, An
     # con imagen o diagrama se mandaron, cuáles ya estaban revisadas y cuáles no se revisaron (tope).
     bitacora: Dict[str, Dict[str, Any]] = {}
     paginas_render = 0
+    # Una llamada a Claude por folio con todos sus archivos (ENTREGABLE y complementos): la cuota
+    # de la cuenta limita las llamadas por minuto, no los tokens. Las tareas de preparación nunca
+    # parten un folio (oficina.py), así que aquí están todos sus archivos.
+    grupos: Dict[str, List[Dict[str, Any]]] = {}
+    por_sha: Dict[str, Dict[str, Any]] = {}
+    marcas = GEO.marcas(paq.datos / "assets")  # proveedor_id → huellas de sus logos fuente
 
     for nombre, ruta in sorted(paq.pdfs.items()):
         info = m["archivos"][nombre]
@@ -198,15 +292,19 @@ def preparar(nube: Nube, tarea: Dict[str, Any], dir_tarea: Path) -> Dict[str, An
         ficha = refs.ficha(nombre, info.get("proveedor", ""))
         for h in EX.aplicar_reglas(doc, reglas_perfil):
             reglas.append({**h, "archivo": nombre})
+        # Geometría de la página y logo contra los logos fuente del cliente (puntos 11, 12, 17, 18, 27).
+        try:
+            reglas += GEO.revisar(ruta, nombre, marcas, ficha.get("proveedor_id", ""))
+        except Exception as e:  # noqa: BLE001 - no detiene la revisión del documento
+            print(f"aviso: no se pudo medir la geometría de {nombre}: {e}", flush=True)
         if cfg_img["activo"]:
             try:
                 inventarios[nombre] = IM.inventario(ruta, cfg_img)
             except Exception as e:  # noqa: BLE001 - no detiene la revisión del documento
                 print(f"aviso: no se pudieron leer las imágenes de {nombre}: {e}", flush=True)
-        rid = f"{info['sha256'][:24]}"
-        if rid in mapa:  # copia exacta de otro documento (otro folio): la IA lo revisa una sola vez
-            mapa[rid].setdefault("copias", []).append(nombre)
-            bitacora[nombre] = {"copia_de": mapa[rid]["archivo"]}
+        if info["sha256"] in por_sha:  # copia exacta de otro documento (otro folio): la IA lo revisa una sola vez
+            por_sha[info["sha256"]].setdefault("copias", []).append(nombre)
+            bitacora[nombre] = {"copia_de": por_sha[info["sha256"]]["archivo"]}
             continue
         contexto_fuentes, con_fuentes = "", []
         for fnombre, fuente in fuentes.items():
@@ -253,23 +351,22 @@ def preparar(nube: Nube, tarea: Dict[str, Any], dir_tarea: Path) -> Dict[str, An
                    f"TEXTO DEL DOCUMENTO (sin encabezados ni pies repetidos):\n{texto}")
         contenido: List[Dict[str, Any]] = []
         for n, jpg in imagenes:
-            contenido.append({"type": "text", "text": f"Imagen de la página {n}:"})
+            contenido.append({"type": "text", "text": f"Imagen de la página {n} de {nombre}:"})
             contenido.append({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
                                                           "data": base64.b64encode(jpg).decode()}})
         contenido.append({"type": "text", "text": usuario})
 
-        registros.append(json.dumps({"recordId": rid, "modelInput": {
-            "anthropic_version": "bedrock-2023-05-31",
-            "max_tokens": int(perfil.get("max_tokens_salida", 2500)),
-            "temperature": 0,
-            "system": sis,
-            "messages": [{"role": "user", "content": contenido}],
-        }}, ensure_ascii=False))
-        mapa[rid] = {"archivo": nombre, "sha256": info["sha256"], "proveedor": info.get("proveedor", ""),
-                     "folio": ficha.get("folio", ""), "paginas_imagen": [n for n, _ in imagenes],
-                     "con_fuentes": con_fuentes, "perfil": perfil.ref,
-                     "tokens_estimados": int((len(sis) + len(usuario)) / CHARS_POR_TOKEN)
-                     + TOKENS_POR_IMAGEN * len(imagenes)}
+        doc_mapa = {"archivo": nombre, "sha256": info["sha256"], "proveedor": info.get("proveedor", ""),
+                    "folio": ficha.get("folio", ""), "paginas_imagen": [n for n, _ in imagenes],
+                    "con_fuentes": con_fuentes}
+        por_sha[info["sha256"]] = doc_mapa
+        llave = ficha.get("uuid") or ficha.get("folio")
+        clave = f"{info.get('proveedor', '')}|{llave}" if llave else f"|{nombre}"
+        grupos.setdefault(clave, []).append({"doc": doc_mapa, "contenido": contenido,
+                                             "tokens": int(len(usuario) / CHARS_POR_TOKEN)
+                                             + TOKENS_POR_IMAGEN * len(imagenes)})
+
+    registros, mapa = registros_por_folio(grupos, sis, perfil)
 
     tid = tarea["task_id"]
     if registros:
@@ -304,10 +401,12 @@ def _mapas(nube: Nube, m: Dict[str, Any], intento: Optional[str] = None) -> Dict
             if rid not in mapa:
                 mapa[rid] = info
                 continue
-            copias = mapa[rid].setdefault("copias", [])
-            for a in [info["archivo"], *info.get("copias", [])]:
-                if a != mapa[rid]["archivo"] and a not in copias:
-                    copias.append(a)
+            # Mismo recordId = los mismos PDF (en el mismo orden): los del otro grupo son copias.
+            for previo, nuevo in zip(_docs(mapa[rid]), _docs(info)):
+                copias = previo.setdefault("copias", [])
+                for a in [nuevo["archivo"], *nuevo.get("copias", [])]:
+                    if a != previo["archivo"] and a not in copias:
+                        copias.append(a)
     return mapa
 
 
@@ -356,17 +455,28 @@ def enviar(nube: Nube, tarea: Dict[str, Any], dir_tarea: Path) -> Dict[str, Any]
     corrida = tarea["task_id"]
     intento = tarea.get("intento")
     mapa = _mapas(nube, m, intento)
-    entradas = [o["Key"] for o in nube.listar(f"{_pref_bedrock(m, 'entrada', intento)}/")
-                if o["Key"].endswith(".jsonl")]
+    if tarea.get("escalada"):
+        # Segunda opinión: solo los folios que la primera revisión mandó al modelo profundo.
+        entradas = [tarea["entrada"]]
+        rids = {json.loads(x)["recordId"] for x in nube.s3.get_object(Bucket=nube.cfg.bucket, Key=tarea["entrada"])
+                ["Body"].read().decode("utf-8").splitlines() if x.strip()}
+        mapa = {r: v for r, v in mapa.items() if r in rids}
+    else:
+        entradas = [o["Key"] for o in nube.listar(f"{_pref_bedrock(m, 'entrada', intento)}/")
+                    if o["Key"].endswith(".jsonl")]
     total = len(mapa)
     if not total:
         nube.etapa_definir(m["lote"], m["version"], "capa2_recoger", 0, {}, corrida=corrida)
         sig = _encolar_consolidar(nube, m, tarea)
         return {"salidas": [], "metricas": {"registros": 0}, "siguiente": sig}
 
+    modelo, precios, _ = _modelo(nube, tarea)
     tok_est = sum(v["tokens_estimados"] for v in mapa.values())
-    lotes = total >= nube.cfg.bedrock_min
-    est = costo_usd(nube.cfg.precios, tok_est, total * 1200, 0, lotes)
+    # La segunda opinión va siempre por llamada directa: son pocos folios y su recoger cuenta como
+    # el de la primera revisión (la etapa espera a ambas antes de consolidar).
+    lotes = total >= nube.cfg.bedrock_min and not tarea.get("escalada")
+    n_docs = sum(len(_docs(v)) for v in mapa.values())
+    est = costo_usd(precios, tok_est, n_docs * 1200, 0, lotes)
     # Si es un reintento de una corrida que ya mandó algo a Claude, el gasto ya se autorizó:
     # volver a revisarlo dejaría la corrida a medias (unos trabajos enviados, otros no).
     if lotes:
@@ -427,7 +537,7 @@ def enviar(nube: Nube, tarea: Dict[str, Any], dir_tarea: Path) -> Dict[str, Any]
                                      [json.loads(x)["recordId"] for x in trozo.open("rb") if x.strip()])
         salida = f"{_pref_bedrock(m, 'salida', intento)}/{nombre}/"
         n_reg = sum(1 for _ in trozo.open("rb"))
-        arn = _crear_job(nube, nombre, key_in, salida, m["lote"])
+        arn = _crear_job(nube, nombre, key_in, salida, m["lote"], modelo)
         recoger = {"tipo": "capa2_recoger", "task_id": f"recoger-{nombre}", "cliente": nube.cfg.cliente,
                    "lote": m["lote"], "version": m["version"], "manifiesto": tarea["manifiesto"],
                    "job": nombre, "salida": salida, "ids": key_ids, "lotes": True, "perfil": tarea.get("perfil"),
@@ -477,25 +587,67 @@ def _bajo_demanda(nube: Nube, m: Dict[str, Any], tarea: Dict[str, Any], entradas
             lineas += [x for x in nube.s3.get_object(Bucket=nube.cfg.bucket, Key=key)["Body"].read()
                        .decode("utf-8").splitlines() if x.strip()]
         lineas = list(_sin_repetidos(lineas, set()))
+        # Cada respuesta se guarda en cuanto llega: si la máquina o el trabajo mueren a media corrida,
+        # el reintento solo pide las que faltan y lo ya pagado no se pierde.
+        partes = f"{key_out}.partes/"
+        guardadas = {o["Key"] for o in nube.listar(partes)}
+        limite = time.time() + float(P().get("envio_max_minutos", ENVIO_MAX_MINUTOS)) * 60
+        tope_diario = threading.Event()
+        modelo, _, por_minuto = _modelo(nube, tarea)
+        # Otro modelo que el de la configuración lleva su propio contador: cada modelo tiene su cuota.
+        cupo = "" if modelo == nube.cfg.modelo_id else modelo
+
+        def _pendiente(reg: Dict[str, Any], motivo: str) -> str:
+            # Rechazada o sin intentar: no se cobró; queda pendiente para la versión siguiente.
+            return json.dumps({"recordId": reg["recordId"], "error": {"errorMessage": motivo}}, ensure_ascii=False)
 
         def _uno(linea: str) -> str:
             reg = json.loads(linea)
-            try:
-                r = nube.bedrock_rt.invoke_model(modelId=nube.cfg.modelo_id, body=json.dumps(reg["modelInput"]),
-                                                 contentType="application/json", accept="application/json")
-                return json.dumps({"recordId": reg["recordId"], "modelOutput": json.loads(r["body"].read())},
-                                  ensure_ascii=False)
-            except Exception as e:  # noqa: BLE001
-                return json.dumps({"recordId": reg["recordId"], "error": {"errorMessage": str(e)}},
-                                  ensure_ascii=False)
+            parte = partes + hashlib.sha1(reg["recordId"].encode("utf-8")).hexdigest() + ".json"
+            if parte in guardadas:
+                return nube.s3.get_object(Bucket=nube.cfg.bucket, Key=parte)["Body"].read().decode("utf-8")
+            for intento in range(SATURADA_INTENTOS):
+                if tope_diario.is_set():
+                    return _pendiente(reg, "sin enviar: se agotó el cupo diario de tokens de la cuenta")
+                if time.time() > limite:
+                    return _pendiente(reg, "sin enviar: se acabó el tiempo de la tarea")
+                nube.turno_modelo(cupo, por_minuto)
+                try:
+                    r = nube.bedrock_rt.invoke_model(modelId=modelo, body=json.dumps(reg["modelInput"]),
+                                                     contentType="application/json", accept="application/json")
+                    salida = json.dumps({"recordId": reg["recordId"], "modelOutput": json.loads(r["body"].read())},
+                                        ensure_ascii=False)
+                except Exception as e:  # noqa: BLE001
+                    # Saturada: Bedrock la rechazó sin procesarla (no se cobra); se repite con otro
+                    # turno, salvo que sea el tope diario. Cualquier otro error no se reintenta: la
+                    # llamada pudo haberse cobrado.
+                    if "ThrottlingException" in str(e):
+                        if TOPE_DIARIO in str(e).lower():
+                            tope_diario.set()
+                            return _pendiente(reg, str(e))
+                        if intento + 1 < SATURADA_INTENTOS:
+                            time.sleep(60 - time.time() % 60)
+                            continue
+                        return _pendiente(reg, str(e))
+                    salida = json.dumps({"recordId": reg["recordId"], "error": {"errorMessage": str(e)}},
+                                        ensure_ascii=False)
+                nube.escribir_bytes(parte, salida.encode("utf-8"), "application/json")
+                return salida
+            raise AssertionError("inalcanzable")
 
-        with ThreadPoolExecutor(max_workers=4) as ex:
+        # Las llamadas esperan turno (nube.turno_modelo): la cuota es de la cuenta, no de la máquina.
+        with ThreadPoolExecutor(max_workers=int(P().get("llamadas_simultaneas", 8))) as ex:
             resultados = list(ex.map(_uno, lineas))
         nube.escribir_bytes(key_out, ("\n".join(resultados) + "\n").encode("utf-8"), "application/x-ndjson")
-    nube.etapa_definir(m["lote"], m["version"], "capa2_recoger", 1, _tarea_consolidar(m, tarea), corrida=corrida)
+    if not tarea.get("escalada"):  # la segunda opinión no abre etapa: cuenta como la primera revisión
+        nube.etapa_definir(m["lote"], m["version"], "capa2_recoger", 1, _tarea_consolidar(m, tarea), corrida=corrida)
     rec = recoger(nube, {"tipo": "capa2_recoger", "task_id": f"recoger-{nombre}", "lote": m["lote"],
                          "version": m["version"], "manifiesto": tarea["manifiesto"], "job": nombre,
-                         "salida": salida, "lotes": False, "registrado": False, "intento": intento}, dir_tarea)
+                         "salida": salida, "lotes": False, "registrado": False, "intento": intento,
+                         "cliente": nube.cfg.cliente, "perfil": tarea.get("perfil"),
+                         "escalada": tarea.get("escalada", False), "entrada": tarea.get("entrada"),
+                         "cuenta_como": tarea.get("cuenta_como")},
+                  dir_tarea)
     rec["metricas"].update({"registros": total, "modo": "bajo_demanda"})
     return rec
 
@@ -570,6 +722,9 @@ def recoger(nube: Nube, tarea: Dict[str, Any], dir_tarea: Path) -> Dict[str, Any
     # Documentos que llevaba el trabajo: los que no tengan respuesta quedan como "no analizados" en vez
     # de perderse. Bajo demanda se mandan todos los del mapa.
     esperados = set(_leer_json_o(nube, tarea["ids"], [])) if tarea.get("ids") else (set() if lotes else set(mapa))
+    if tarea.get("escalada"):  # la segunda opinión solo llevaba los folios escalados; los demás ya se recogieron
+        esperados = {json.loads(x)["recordId"] for x in nube.s3.get_object(Bucket=nube.cfg.bucket, Key=tarea["entrada"])
+                     ["Body"].read().decode("utf-8").splitlines() if x.strip()}
     if not salidas and not esperados:
         raise PaqueteRechazado(f"el trabajo {tarea['job']} terminó en «{estado}» sin archivos de salida")
 
@@ -578,6 +733,11 @@ def recoger(nube: Nube, tarea: Dict[str, Any], dir_tarea: Path) -> Dict[str, Any
     tok_in = tok_out = tok_cache = 0
     textos: Dict[str, Any] = {}
     respondidos: set = set()
+    modelo, precios, _ = _modelo(nube, tarea)
+    # Primera revisión con escalamiento: los folios dudosos no se escriben aquí, se mandan al modelo
+    # profundo junto con lo que encontró el rápido (rid → propuesta y motivo).
+    esc = {} if tarea.get("escalada") else _escalamiento()
+    escalados: Dict[str, Dict[str, Any]] = {}
     for key in salidas:
         cuerpo = nube.s3.get_object(Bucket=nube.cfg.bucket, Key=key)["Body"].read().decode("utf-8")
         for linea in cuerpo.splitlines():
@@ -585,10 +745,9 @@ def recoger(nube: Nube, tarea: Dict[str, Any], dir_tarea: Path) -> Dict[str, Any
                 continue
             r = json.loads(linea)
             respondidos.add(r.get("recordId"))
-            info = mapa.get(r.get("recordId"), {})
-            archivo = info.get("archivo", r.get("recordId"))
+            docs = _docs(mapa.get(r.get("recordId"), {})) or [{"archivo": r.get("recordId")}]
             # Las copias exactas (otros folios) reciben el mismo resultado: se revisó y se pagó una vez.
-            todos = [archivo, *info.get("copias", [])]
+            todos = [a for d in docs for a in [d["archivo"], *d.get("copias", [])]]
             if r.get("error") or "modelOutput" not in r:
                 errores += [{"archivo": a, "error": r.get("error")} for a in todos]
                 continue
@@ -602,32 +761,54 @@ def recoger(nube: Nube, tarea: Dict[str, Any], dir_tarea: Path) -> Dict[str, Any
             except Exception as e:  # noqa: BLE001
                 errores += [{"archivo": a, "error": f"respuesta no es JSON: {e}"} for a in todos]
                 continue
-            doc = _cargar_texto(nube, m, info.get("sha256", ""), textos)
-            validos, invalidos = [], []
+            # Cada hallazgo se valida contra el texto del archivo al que Claude lo atribuye; si no dice
+            # de cuál (o no es del folio) no se puede verificar la cita y se descarta.
+            validos: Dict[str, List[Dict[str, Any]]] = {d["archivo"]: [] for d in docs}
+            invalidos: Dict[str, List[Dict[str, Any]]] = {d["archivo"]: [] for d in docs}
+            propuestos: List[Dict[str, Any]] = []  # hallazgos que pasaron la validación, tal como vinieron
             for h in datos.get("hallazgos", []) or []:
-                ok, motivo = validar(h, doc, info.get("paginas_imagen", []), info.get("con_fuentes", []))
+                d = _doc_de(h.get("archivo"), docs)
+                if d is None:
+                    invalidos[docs[0]["archivo"]].append({
+                        "punto": h.get("punto"), "candidato": h.get("detectado", ""),
+                        "motivo": f"validación automática: el archivo «{h.get('archivo') or ''}» no es de este folio"})
+                    continue
+                doc = _cargar_texto(nube, m, d.get("sha256", ""), textos)
+                ok, motivo = validar(h, doc, d.get("paginas_imagen", []), d.get("con_fuentes", []))
                 if ok:
-                    validos.append({k: h.get(k) for k in ("punto", "pagina", "defecto", "cita", "detectado",
-                                                           "contraste", "porque", "accion")})
+                    propuestos.append(h)
+                    validos[d["archivo"]].append({k: h.get(k) for k in ("punto", "pagina", "defecto", "cita",
+                                                                         "detectado", "contraste", "porque", "accion")})
                 else:
-                    invalidos.append({"punto": h.get("punto"), "candidato": h.get("detectado", ""),
-                                      "motivo": f"validación automática: {motivo}"})
-            invalidos += [{"punto": d.get("punto"), "candidato": d.get("candidato", ""), "motivo": d.get("motivo", "")}
-                          for d in datos.get("descartados", []) or []]
-            for a in todos:
-                base = {"origen": "capa2", "archivo": a, "proveedor": info.get("proveedor", "") if a == archivo else "",
-                        "folio": info.get("folio", "") if a == archivo else ""}
-                if a != archivo:
-                    base["revision_compartida_con"] = archivo
-                if datos.get("criterio_materialidad"):
-                    criterios[a] = str(datos["criterio_materialidad"]).upper()
-                hallazgos += [{**base, **h} for h in validos]
-                descartados += [{**base, **d} for d in invalidos]
+                    invalidos[d["archivo"]].append({"punto": h.get("punto"), "candidato": h.get("detectado", ""),
+                                                    "motivo": f"validación automática: {motivo}"})
+            for x in datos.get("descartados", []) or []:
+                d = _doc_de(x.get("archivo"), docs) or docs[0]
+                invalidos[d["archivo"]].append({"punto": x.get("punto"), "candidato": x.get("candidato", ""),
+                                                "motivo": x.get("motivo", "")})
+            motivo_esc = _motivo_escalar(esc, r["recordId"], propuestos) if esc else ""
+            if motivo_esc:
+                escalados[r["recordId"]] = {"motivo": motivo_esc, "hallazgos": propuestos,
+                                            "archivos": [d["archivo"] for d in docs]}
+                continue
+            criterio = datos.get("criterio_materialidad")
+            for d in docs:
+                c = criterio.get(d["archivo"]) if isinstance(criterio, dict) else criterio
+                for a in [d["archivo"], *d.get("copias", [])]:
+                    base = {"origen": "capa2", "modelo": modelo, "archivo": a,
+                            "proveedor": d.get("proveedor", "") if a == d["archivo"] else "",
+                            "folio": d.get("folio", "") if a == d["archivo"] else ""}
+                    if a != d["archivo"]:
+                        base["revision_compartida_con"] = d["archivo"]
+                    if c:
+                        criterios[a] = str(c).upper()
+                    hallazgos += [{**base, **h} for h in validos[d["archivo"]]]
+                    descartados += [{**base, **x} for x in invalidos[d["archivo"]]]
     for rid in sorted(esperados - respondidos):
-        info = mapa.get(rid, {})
-        for a in [info.get("archivo", rid), *info.get("copias", [])]:
-            errores.append({"archivo": a, "error": f"el trabajo terminó en «{estado or 'desconocido'}» "
-                                                   f"sin respuesta para este documento"})
+        for d in _docs(mapa.get(rid, {})) or [{"archivo": rid}]:
+            for a in [d["archivo"], *d.get("copias", [])]:
+                errores.append({"archivo": a, "error": f"el trabajo terminó en «{estado or 'desconocido'}» "
+                                                       f"sin respuesta para este documento"})
 
     job = tarea["job"]
     nube.escribir_bytes(f"{pref_c2}/hallazgos/{job}.jsonl",
@@ -644,17 +825,76 @@ def recoger(nube: Nube, tarea: Dict[str, Any], dir_tarea: Path) -> Dict[str, Any
     # no hay errores, no debe quedar el archivo de la vez anterior.
     nube.escribir_json(f"{pref_c2}/errores/{job}.json", errores)
 
-    usd = costo_usd(nube.cfg.precios, tok_in, tok_out, tok_cache, lotes)
+    usd = costo_usd(precios, tok_in, tok_out, tok_cache, lotes)
     # En un reintento el gasto ya está sumado: tampoco se repite la métrica (la usa la alarma de gasto diario).
-    pdfs = len(respondidos | esperados)  # documentos mandados a la IA (las copias no cuentan)
+    # Documentos mandados a la IA (las copias no cuentan; un registro lleva todos los de un folio).
+    pdfs = sum(len(_docs(mapa.get(r, {}))) or 1 for r in respondidos | esperados)
     if nube.gasto_sumar(usd, tok_in, tok_out, tok_cache, pdfs, clave=job):
         nube.metricas({"CostoModeloUSD": usd, "TokensEntrada": tok_in, "TokensSalida": tok_out,
                        "PDFsCapa2": pdfs, "HallazgosCapa2": len(hallazgos),
                        "ErroresModelo": len(errores)})
     if tarea.get("registrado", True):
         nube.job_marcar(job, "recogido")
-    siguiente = _avanzar_etapa(nube, m, "capa2_recoger", tarea["task_id"])
+    n_escalados = len(escalados)
+    if escalados:
+        # La etapa no avanza todavía: la segunda opinión cuenta por esta tarea cuando termine.
+        siguiente = _escalar(nube, m, tarea, job, dict(escalados))
+    else:
+        siguiente = _avanzar_etapa(nube, m, "capa2_recoger", tarea.get("cuenta_como") or tarea["task_id"])
     return {"salidas": [f"{pref_c2}/hallazgos/{job}.jsonl"],
             "metricas": {"hallazgos": len(hallazgos), "descartados": len(descartados), "errores": len(errores),
-                         "tokens_entrada": tok_in, "tokens_salida": tok_out, "costo_usd": round(usd, 4)},
+                         "tokens_entrada": tok_in, "tokens_salida": tok_out, "costo_usd": round(usd, 4),
+                         "modelo": modelo, "escalados": n_escalados},
             "siguiente": siguiente}
+
+
+def _motivo_escalar(esc: Dict[str, Any], rid: str, propuestos: List[Dict[str, Any]]) -> str:
+    """Por qué un folio necesita la segunda opinión del modelo profundo ("" si no la necesita)."""
+    dudosos = [h for h in propuestos if str(h.get("confianza") or "").strip().lower() != "alta"]
+    if dudosos:
+        return f"{len(dudosos)} hallazgo(s) sin confianza alta"
+    dificiles = {int(p) for p in esc.get("puntos_dificiles", [])}
+    puntos = sorted({int(h["punto"]) for h in propuestos if int(h["punto"]) in dificiles})
+    if puntos:
+        return "hallazgos en puntos de criterio: " + ", ".join(map(str, puntos))
+    # Muestra de control: también suben folios sin dudas, para medir lo que se le escapa al rápido.
+    if int(hashlib.sha256(rid.encode()).hexdigest()[:8], 16) / 0xFFFFFFFF < float(esc.get("muestra_control", 0)):
+        return "muestra de control"
+    return ""
+
+
+def _escalar(nube: Nube, m: Dict[str, Any], tarea: Dict[str, Any], job: str,
+             escalados: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+    """Arma los registros de la segunda opinión (el mismo mensaje del folio + lo que propuso el
+    modelo rápido) y encola su envío al modelo profundo."""
+    intento = tarea.get("intento")
+    pref_c2 = prefijo_capa2(nube, m, intento)
+    nube.escribir_json(f"{pref_c2}/escalamiento/{job}.json", escalados)
+    lineas: List[str] = []
+    for o in nube.listar(f"{_pref_bedrock(m, 'entrada', intento)}/"):
+        if not o["Key"].endswith(".jsonl"):
+            continue
+        for x in nube.s3.get_object(Bucket=nube.cfg.bucket, Key=o["Key"])["Body"].read().decode("utf-8").splitlines():
+            if not x.strip():
+                continue
+            reg = json.loads(x)
+            e = escalados.pop(reg["recordId"], None)
+            if e is None:
+                continue
+            propuesta = [{k: h.get(k) for k in ("archivo", "punto", "pagina", "defecto", "cita", "detectado",
+                                                 "contraste", "porque", "accion", "confianza")} for h in e["hallazgos"]]
+            reg["modelInput"]["messages"][0]["content"].append({"type": "text", "text": (
+                "SEGUNDA OPINIÓN. Una primera revisión rápida (sin confirmar) propuso estos hallazgos:\n"
+                + json.dumps(propuesta, ensure_ascii=False, indent=1)
+                + "\nRevisa el folio completo con el mismo catálogo y criterios. En «hallazgos» pon solo los que "
+                  "confirmes (corrige cita, página o acción si hace falta) y los que la primera revisión no vio; "
+                  "los propuestos que no se sostengan van a «descartados» con su motivo.")})
+            lineas.append(json.dumps(reg, ensure_ascii=False))
+    key = f"{_pref_bedrock(m, 'escalada', intento)}/{job}.jsonl"
+    nube.escribir_bytes(key, ("\n".join(lineas) + "\n").encode("utf-8"), "application/x-ndjson")
+    t = {"tipo": "capa2_enviar", "task_id": f"escalar-{job}", "cliente": nube.cfg.cliente, "lote": m["lote"],
+         "version": m["version"], "manifiesto": tarea["manifiesto"], "perfil": tarea.get("perfil"),
+         "opciones": tarea.get("opciones", {}), "intento": intento, "escalada": True, "entrada": key,
+         "cuenta_como": tarea.get("cuenta_como") or tarea["task_id"]}
+    nube.encolar(t)
+    return t

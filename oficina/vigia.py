@@ -8,6 +8,7 @@ Estructura que espera dentro de `vigia.raiz` (Google Drive para escritorio):
 
     <raiz>/<carpeta del cliente>/GOBERNANZA_*.xlsx           (o dentro de cada periodo)
     <raiz>/<carpeta del cliente>/<PERIODO>/<PROVEEDOR>/*.pdf  (PERIODO: AGOSTO, SEPTIEMBRE_Q1…)
+    <raiz>/<carpeta del cliente>/_LOGOS/*.png|jpg            (logos fuente; el nombre dice de quién es)
 
 Cada periodo es un lote; cada vez que hay documentos nuevos o cambiados sube la versión siguiente
 (v01, v02…), corre la primera revisión (Motor) y después la segunda (IA) y el Excel. Solo se
@@ -43,7 +44,9 @@ import gobernanza as GOB
 import oficina as OF
 
 AQUI = Path(__file__).resolve().parent
-DEFECTOS = {"estabilidad_minutos": 10, "espera_folio_horas": 24, "min_pdfs": 100, "max_espera_horas": 12}
+# motor: correr también el Motor (capa 1). Por defecto no: se audita solo con la skill.
+DEFECTOS = {"estabilidad_minutos": 10, "espera_folio_horas": 24, "min_pdfs": 100, "max_espera_horas": 12,
+            "motor": False}
 
 
 def _ns(**k):
@@ -135,6 +138,28 @@ def _copiar(sel: Dict[str, Any], destino: Path) -> None:
         d = destino / nombre
         d.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(p, d)
+
+
+def _logos(carpeta_cliente: Path, facturas: List[Dict[str, Any]], assets: Path) -> Dict[str, int]:
+    """Copia los logos fuente de <carpeta del cliente>/_LOGOS a assets/<proveedor_id>/marca, según
+    el nombre del archivo; los que no se asocian a un proveedor de la Gobernanza van a assets/_otros
+    (sirven para reconocer el logo de otra empresa en una portada, pto 18)."""
+    shutil.rmtree(assets, ignore_errors=True)
+    origen = carpeta_cliente / "_LOGOS"
+    if not origen.is_dir():
+        return {}
+    emisores = {f["emisor"] for f in facturas}
+    cuenta: Dict[str, int] = {}
+    for p in sorted(origen.rglob("*")):
+        if not p.is_file() or p.suffix.lower() not in (".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".pdf", ".svg"):
+            continue
+        e = GOB.emisor_de_logo(p.name, emisores)
+        pid = GOB.proveedor_id(e) if e else "_otros"
+        d = assets / pid / "marca"
+        d.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(p, d / p.name)
+        cuenta[pid] = cuenta.get(pid, 0) + 1
+    return cuenta
 
 
 def _consolidado_listo(of: Oficina, bucket: str, lote: str, version: str) -> bool:
@@ -293,16 +318,29 @@ def atender_lote(of: Oficina, cliente: str, carpeta_cliente: Path, periodo: Path
     n_plan, _, sin = GOB.armar_datos((trabajo / "pdfs").rglob("*.pdf"), facturas, trabajo / "datos", lote, log)
     if sin:  # no debería pasar: seleccionar() ya los dejó fuera
         log(f"{lote}: {len(sin)} PDF sin factura al armar el plan: {sin[:3]}")
+    logos = _logos(carpeta_cliente, facturas, trabajo / "datos" / "assets")
+    if logos:
+        sin_logo = sorted({GOB.proveedor_id(f["emisor"]) for f in facturas} - set(logos))
+        log(f"{lote}: logos de {len([k for k in logos if k != '_otros'])} proveedores"
+            + (f"; sin logo: {', '.join(sin_logo)}" if sin_logo else ""))
     r = OF.cmd_subir(of, _ns(cliente=cliente, lote=lote, version=siguiente, pdfs=str(trabajo / "pdfs"),
                              periodo=lote, datos=str(trabajo / "datos"), version_previa=version))
     log(f"{lote}/{siguiente}: subidos {r['subidos']} PDF ({r['archivos']} en la versión, {n_plan} en el plan)")
-    r = OF.cmd_encolar(of, _ns(cliente=cliente, lote=lote, version=siguiente, capa="1", perfil=perfil))
-    log(f"{lote}/{siguiente}: primera revisión encolada ({r.get('pdfs', 0)} PDF)")
+    subidos = {p.relative_to(periodo).as_posix(): st["vistos"][p.relative_to(periodo).as_posix()]["mtime"]
+               for p in sel["listos"]}
     avisar(f"Auditando {lote} {siguiente.upper()}", f"{carpeta_cliente.name}: {len(nuevos)} PDF nuevos o cambiados")
-    # Sin tareas (p. ej. se volvió a guardar un PDF sin cambiar su contenido): pasa directo a la IA.
-    st.update(version=siguiente, fase="capa1", tareas_capa1=r.get("encoladas", 0),
-              subidos={p.relative_to(periodo).as_posix(): st["vistos"][p.relative_to(periodo).as_posix()]["mtime"]
-                       for p in sel["listos"]})
+    if cfg.get("motor"):
+        r = OF.cmd_encolar(of, _ns(cliente=cliente, lote=lote, version=siguiente, capa="1", perfil=perfil))
+        log(f"{lote}/{siguiente}: primera revisión (Motor) encolada ({r.get('pdfs', 0)} PDF)")
+        # Sin tareas (p. ej. se volvió a guardar un PDF sin cambiar su contenido): pasa directo a la IA.
+        st.update(version=siguiente, fase="capa1", tareas_capa1=r.get("encoladas", 0), subidos=subidos)
+        return
+    # Solo la skill: QA determinista y Claude, sin el Motor.
+    r = OF.cmd_encolar(of, _ns(cliente=cliente, lote=lote, version=siguiente, capa="2", perfil=perfil))
+    if not r.get("encoladas"):  # nada que mandar a la IA: el Excel sale directo de consolidar
+        OF.cmd_encolar(of, _ns(cliente=cliente, lote=lote, version=siguiente, capa="consolidar", perfil=perfil))
+    log(f"{lote}/{siguiente}: revisión con la skill encolada ({r.get('pdfs', 0)} PDF)")
+    st.update(version=siguiente, fase="capa2", subidos=subidos)
 
 
 def main() -> None:

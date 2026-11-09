@@ -1,4 +1,7 @@
-"""Consolidación: capa 1 + capa 2 → Excel oficial de auditoría.
+"""Consolidación: QA determinista de la skill + capa 2 → Excel oficial de auditoría.
+
+El Motor (capa 1) ya no entra salvo que el perfil diga `usar_motor: true`: sus reglas son las
+de fabricar los documentos, no las de la skill de auditoría, y daban falsos positivos.
 
 Formato acordado (ajustes vigentes al 9-oct-2026):
   HALLAZGOS   una fila por archivo con hallazgo. A–D fijas (CLIENTE INICIAL,
@@ -31,6 +34,7 @@ try:
 except ImportError:  # pragma: no cover
     import fitz
 from openpyxl import Workbook
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.cell.rich_text import CellRichText, TextBlock
 from openpyxl.cell.text import InlineFont
 from openpyxl.drawing.image import Image as XLImage
@@ -41,6 +45,7 @@ from openpyxl.utils import get_column_letter
 from openpyxl.utils.units import pixels_to_EMU
 
 from . import extraccion as EX
+from . import forma as FO
 from . import fuentes as FU
 from . import imagenes as IM
 from .perfil import P
@@ -54,6 +59,7 @@ except Exception:  # noqa: BLE001
     ACCION_MOTOR, NOMBRE_MOTOR = {}, {}
 
 MAX_IMAGENES = 600
+RECUADRO = (220, 0, 0)  # rojo con que se señala la cita en la captura
 AZUL = PatternFill("solid", fgColor="DDEBF7")
 ENCABEZADO = PatternFill("solid", fgColor="1F3864")
 ROJO = InlineFont(color="FFC00000", b=True)
@@ -98,6 +104,24 @@ def _normalizar_capa1(h: Dict[str, Any], nombres: Dict[str, str]) -> Optional[Di
         "contraste": h.get("contraste", ""), "porque": h.get("porque", ""),
         "accion": ACCION_MOTOR.get(punto_motor, ""), "folio": h.get("folio", ""),
     }
+
+
+def _limpiar_libro(wb) -> None:
+    """Quita los caracteres de control que traen algunos PDF (y las citas tomadas de ellos):
+    Excel no los admite y el libro no se podría guardar."""
+    for ws in wb.worksheets:
+        for fila in ws.iter_rows():
+            for c in fila:
+                v = c.value
+                if isinstance(v, str) and ILLEGAL_CHARACTERS_RE.search(v):
+                    c.value = ILLEGAL_CHARACTERS_RE.sub("", v)
+                elif isinstance(v, CellRichText):
+                    for b in v:
+                        if isinstance(b, TextBlock) and ILLEGAL_CHARACTERS_RE.search(b.text):
+                            b.text = ILLEGAL_CHARACTERS_RE.sub("", b.text)
+                    if any(isinstance(b, str) and ILLEGAL_CHARACTERS_RE.search(b) for b in v):
+                        c.value = CellRichText(*[ILLEGAL_CHARACTERS_RE.sub("", b) if isinstance(b, str) else b
+                                                 for b in v])
 
 
 def _dedupe(hs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -246,21 +270,51 @@ def bitacora_visualizaciones(m: Dict[str, Any], bit: Dict[str, Dict[str, Any]], 
     return out
 
 
+# ---------------------------------------------------- QA determinista de la skill
+def _documento(nube: Nube, m: Dict[str, Any], sha: str) -> Optional[EX.Documento]:
+    """Texto que guardó la segunda revisión, de esta versión o de la previa."""
+    for version in filter(None, (m["version"], m.get("version_previa"))):
+        try:
+            raw = nube.s3.get_object(Bucket=nube.cfg.bucket,
+                                     Key=f"bedrock/textos/{m['lote']}/{version}/{sha}.json.gz")["Body"].read()
+            return EX.Documento.desde_dict(json.loads(gzip.decompress(raw)))
+        except Exception:  # noqa: BLE001
+            continue
+    return None
+
+
+def forma_vigente(nube: Nube, m: Dict[str, Any], archivos_ia: set,
+                  fichas: Dict[str, Dict[str, str]], fuentes: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+    """Revisión de la skill sin modelo: forma, aritmética y cruces exactos contra la Gobernanza,
+    los demás clientes del lote y la Gobernanza espejo. Por documento solo lo que se revisó en esta
+    versión (lo demás llega con arrastrar); el punto 14 (folio sin ENTREGABLE) siempre sobre todo el lote."""
+    out: List[Dict[str, Any]] = []
+    cache: Dict[str, Optional[EX.Documento]] = {}
+    otros = [{"cliente": f.get("cliente_final", ""), "rfc": f.get("rfc_receptor", "")} for f in fichas.values()]
+    espejo = next((f for f in (fuentes or {}).values() if f.hay_datos and f.nombre == "espejo_conceptos"), None)
+    for a in sorted(archivos_ia & set(m["archivos"])):
+        sha = m["archivos"][a]["sha256"]
+        if sha not in cache:
+            cache[sha] = _documento(nube, m, sha)
+        if cache[sha] is not None:
+            ficha = fichas.get(a, {})
+            contexto = {"otros": otros,
+                        "espejo": espejo.ficha(ficha.get("folio", ""), ficha.get("uuid", "")) if espejo else None}
+            out += FO.revisar(cache[sha], a, ficha, contexto)
+    out += FO.folios_sin_entregable(m["archivos"], fichas,
+                                    {n: i.get("proveedor", "") for n, i in m["archivos"].items()})
+    return out
+
+
 # ------------------------------------------------------------------ punto 33
 def _repetidos(nube: Nube, m: Dict[str, Any], archivos: Dict[str, Dict[str, Any]],
                folio_de: Dict[str, str]) -> List[Dict[str, Any]]:
     umbral = float(P().get("similitud_repetido", 0.9))
     textos: Dict[str, set] = {}
     for nombre, info in archivos.items():
-        for version in filter(None, (m["version"], m.get("version_previa"))):
-            try:
-                raw = nube.s3.get_object(Bucket=nube.cfg.bucket,
-                                         Key=f"bedrock/textos/{m['lote']}/{version}/{info['sha256']}.json.gz")["Body"].read()
-                doc = EX.Documento.desde_dict(json.loads(gzip.decompress(raw)))
-                textos[nombre] = EX.shingles(" ".join(p.texto for p in doc.paginas))
-                break
-            except Exception:  # noqa: BLE001
-                continue
+        doc = _documento(nube, m, info["sha256"])
+        if doc is not None:
+            textos[nombre] = EX.shingles(" ".join(p.texto for p in doc.paginas))
     por_prov: Dict[str, List[str]] = collections.defaultdict(list)
     for n in textos:
         por_prov[archivos[n].get("proveedor", "")].append(n)
@@ -286,6 +340,76 @@ def _repetidos(nube: Nube, m: Dict[str, Any], archivos: Dict[str, Dict[str, Any]
 
 
 # ------------------------------------------------------------------ imágenes
+def _palabra(t: str) -> str:
+    return re.sub(r"[^\w$.,/%-]", "", t.lower()).strip(".,")
+
+
+def _renglon(pg, palabras: List[str]) -> List[Any]:
+    """Cita armada con varias celdas de una tabla («3 CAJAS 40 30.00 $1,200.00»): en el PDF cada
+    celda es un texto aparte. Se toma el renglón de la página que tiene casi todas sus palabras (todas
+    si la cita es corta: «CONCEPTO FOLIO 120» no debe caer en el pie «Folio 120»)."""
+    buscadas = [p for p in (_palabra(x) for x in palabras) if p]
+    if len(buscadas) < 2:
+        return []
+    renglones: Dict[int, List[Any]] = collections.defaultdict(list)
+    for w in pg.get_text("words"):
+        renglones[round((w[1] + w[3]) / 2 / 3)].append(w)
+    mejor, cuantas = None, 0
+    for ws in renglones.values():
+        quedan = list(buscadas)
+        usadas = []
+        for w in ws:
+            p = _palabra(w[4])
+            if p in quedan:
+                quedan.remove(p)
+                usadas.append(w)
+        if len(usadas) > cuantas:
+            mejor, cuantas = usadas, len(usadas)
+    minimo = len(buscadas) if len(buscadas) <= 4 else 0.8 * len(buscadas)
+    if not mejor or cuantas < minimo:
+        return []
+    caja = fitz.Rect(mejor[0][:4])
+    for w in mejor[1:]:
+        caja |= fitz.Rect(w[:4])
+    return [caja]
+
+
+def ubicar_cita(pg, cita: str) -> List[Any]:
+    """Dónde está la cita en la página, un rectángulo por renglón ([] si no se encuentra): completa;
+    si es un renglón de tabla, sus celdas; si no aparece seguida (la IA omitió o cambió alguna
+    palabra), los tramos de seis palabras que sí están, solo mientras sigan uno tras otro: un tramo
+    que aparece en otra zona de la página no es esta cita. Mejor sin recuadro que en otro lugar."""
+    palabras = " ".join(str(cita or "").split()).split()
+    if not palabras:
+        return []
+    hits = pg.search_for(" ".join(palabras))
+    if hits:
+        return hits
+    hits = _renglon(pg, palabras)
+    if hits:
+        return hits
+    seguidos: List[Any] = []
+    for t in (" ".join(palabras[i:i + 6]) for i in range(0, len(palabras), 6)):
+        candidatos = pg.search_for(t) if len(t) > 8 else []
+        r = next((x for x in candidatos if not seguidos or -2 <= x.y0 - seguidos[-1].y0 <= 30), None)
+        if r is not None:
+            seguidos.append(r)
+    return seguidos
+
+
+def _recuadros(pix, rects: List[Any], zoom: float) -> None:
+    """Dibuja el recuadro sobre la imagen ya generada (nunca sobre el PDF: la página sigue abierta para
+    las demás capturas y el recuadro aparecería en ellas)."""
+    for r in rects:
+        x0, y0 = int(r.x0 * zoom) - 3, int(r.y0 * zoom) - 3
+        x1, y1 = int(r.x1 * zoom) + 3, int(r.y1 * zoom) + 3
+        for linea in (fitz.IRect(x0, y0, x1, y0 + 2), fitz.IRect(x0, y1 - 2, x1, y1),
+                      fitz.IRect(x0, y0, x0 + 2, y1), fitz.IRect(x1 - 2, y0, x1, y1)):
+            linea &= pix.irect
+            if not linea.is_empty:
+                pix.set_rect(linea, RECUADRO)
+
+
 class Capturas:
     def __init__(self, nube: Nube, m: Dict[str, Any], dir_tmp: Path):
         self.nube, self.m, self.dir = nube, m, dir_tmp / "pdf"
@@ -318,17 +442,27 @@ class Capturas:
         pg = doc[h["pagina"] - 1]
         r = pg.rect
         clip = r
+        hits: List[Any] = []
         cita = str(h.get("cita") or "").strip()
         if h.get("bbox"):  # imagen o firma ubicada: se recorta esa zona
             clip = (fitz.Rect(h["bbox"]) + (-12, -12, 12, 12)) & r
         elif cita:
-            hits = pg.search_for(cita[:60]) or pg.search_for(" ".join(cita.split()[:5]))
+            try:
+                hits = ubicar_cita(pg, cita)
+            except Exception:  # noqa: BLE001 - sin recuadro, la captura sale como antes
+                hits = []
             if hits:
-                y0 = max(r.y0, hits[0].y0 - 40)
-                y1 = min(r.y1, hits[-1].y1 + 40)
+                y0 = max(r.y0, min(x.y0 for x in hits) - 40)
+                y1 = min(r.y1, max(x.y1 for x in hits) + 40)
                 clip = fitz.Rect(r.x0, y0, r.x1, y1)
         try:
-            pix = pg.get_pixmap(dpi=90 if clip != r else 50, clip=clip)
+            dpi = 90 if clip != r else 50
+            pix = pg.get_pixmap(dpi=dpi, clip=clip)
+            if hits:
+                try:
+                    _recuadros(pix, hits, dpi / 72)
+                except Exception:  # noqa: BLE001
+                    pix = pg.get_pixmap(dpi=dpi, clip=clip)
             self.total += 1
             return pix.tobytes("jpeg", jpg_quality=60)
         except Exception:  # noqa: BLE001
@@ -546,6 +680,13 @@ def _hoja_folios(wb, refs: Referencias, m: Dict[str, Any], conteo: Dict[str, int
     return fila - 1
 
 
+def _modelos(nube: Nube) -> str:
+    esc = P().get("escalamiento") or {}
+    if not esc.get("activo"):
+        return (P().get("modelo_unico") or {}).get("modelo") or nube.cfg.modelo_id
+    return f"{esc['rapido']['modelo']} (todos) → {esc['profundo']['modelo']} (segunda opinión)"
+
+
 def _hoja_info(wb, m: Dict[str, Any], nube: Nube, fuentes: Dict[str, Any], resumen: Dict[str, Any]) -> None:
     ws = wb.create_sheet("INFO")
     filas = [
@@ -553,7 +694,7 @@ def _hoja_info(wb, m: Dict[str, Any], nube: Nube, fuentes: Dict[str, Any], resum
         ("Cliente", nube.cfg.cliente_nombre), ("Lote / versión", f"{m['lote']} / {m['version']}"),
         ("Versión previa", m.get("version_previa") or "—"),
         ("Intento de la segunda revisión", resumen.get("intento_capa2") or "—"), ("Motor (huella)", m.get("motor_huella", "")),
-        ("Modelo", nube.cfg.modelo_id), ("Generado (UTC)", dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M")),
+        ("Modelo", _modelos(nube)), ("Generado (UTC)", dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M")),
         ("Archivos / folios", f"{resumen['archivos']} / {resumen['folios']}"),
         ("Hallazgos / masivos", f"{resumen['hallazgos']} / {resumen['masivos']}"),
     ]
@@ -666,6 +807,7 @@ def excel_revision(ruta: Path, m: Dict[str, Any], por_revisar: List[Dict[str, An
     for i, p in enumerate(puntos, 1):
         li.cell(row=i, column=4, value=p)
     li.sheet_state = "hidden"
+    _limpiar_libro(wb)
     wb.save(ruta)
 
 
@@ -764,7 +906,7 @@ def arrastrar(m: Dict[str, Any], previos: List[Dict[str, Any]], pendientes_prev:
     sin_cambio = set(m["archivos"]) - set(m.get("cambiados") or [])
     hs = [{**h, "arrastrado": True} for h in previos  # Motor e imágenes repetidas se recalculan aparte
           if h["archivo"] in sin_cambio and h["archivo"] not in archivos_ia
-          and h.get("origen") not in ("capa1", "imagenes", "revisora")]
+          and h.get("origen") not in ("capa1", "imagenes", "revisora", "expediente")]
     errores = [{"archivo": a, "error": f"pendiente desde la versión {m['version_previa']}", "arrastrado": True}
                for a in sorted(set(pendientes_prev) & sin_cambio - archivos_ia)]
     return hs, errores
@@ -866,8 +1008,10 @@ def ejecutar(nube: Nube, tarea: Dict[str, Any], dir_tarea: Path) -> Dict[str, An
     pref_c2 = prefijo_capa2(nube, m, tarea.get("intento"))  # intento vigente de la segunda revisión
     nombres = {Path(n).name: n for n in m["archivos"]}
 
+    fichas = {n: refs.ficha(n, i.get("proveedor", "")) for n, i in m["archivos"].items()}
+
     # 1. Recolectar
-    crudos_c1 = capa1_vigente(nube, m, nombres)
+    crudos_c1 = capa1_vigente(nube, m, nombres) if P().get("usar_motor", False) else []
     omitidos = collections.Counter(int(h["punto"]) for h in crudos_c1 if int(h.get("punto", 0)) in P().omitir_capa1)
     hs = [x for x in (_normalizar_capa1(h, nombres) for h in crudos_c1) if x]
     hs += _leer_prefijo(nube, f"{pref_c2}/hallazgos/")
@@ -883,6 +1027,7 @@ def ejecutar(nube: Nube, tarea: Dict[str, Any], dir_tarea: Path) -> Dict[str, An
     archivos_ia: set = set()  # los que pasaron por la segunda revisión en esta versión
     for o in nube.listar(f"{pref_c2}/archivos/"):
         archivos_ia.update(nube.leer_json(o["Key"]))
+    hs += forma_vigente(nube, m, archivos_ia, fichas, fuentes)
 
     # 2. Arrastrar de la versión previa lo que no se volvió a auditar
     previos: List[Dict[str, Any]] = []
@@ -929,7 +1074,6 @@ def ejecutar(nube: Nube, tarea: Dict[str, Any], dir_tarea: Path) -> Dict[str, An
     descartados += desc_revisora
 
     # 3. Enriquecer, punto 33, deduplicar
-    fichas = {n: refs.ficha(n, i.get("proveedor", "")) for n, i in m["archivos"].items()}
     folio_de = {n: f.get("folio", "") for n, f in fichas.items()}
     hs += _repetidos(nube, m, m["archivos"], folio_de)
     for h in hs:
@@ -1007,6 +1151,7 @@ def ejecutar(nube: Nube, tarea: Dict[str, Any], dir_tarea: Path) -> Dict[str, An
         "fuentes": {n: f.archivos for n, f in fuentes.items() if f.hay_datos},
     }
     _hoja_info(wb, m, nube, fuentes, resumen)
+    _limpiar_libro(wb)
     wb.save(salida)
     claves = [
         nube.subir(salida, f"{pref}/consolidado/{nombre_xlsx}"),

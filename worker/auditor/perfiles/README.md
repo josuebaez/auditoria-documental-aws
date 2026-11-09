@@ -4,7 +4,7 @@ La auditoría tiene dos partes que se complementan:
 
 | Parte | Qué es | Cómo se actualiza |
 |---|---|---|
-| **Capa 1 · Motor** | Los gates del Motor v3 (320 reglas). No se toca desde aquí. | Se actualiza el Motor en la oficina y se reconstruye la imagen (`worker/build_push.sh`). |
+| **QA determinista de la skill** | Bloque 1 (forma), Bloque 2 (aritmética y cruce contra la Gobernanza) y los cruces exactos de los Bloques 3 a 5 (fechas, tipo de sociedad, otro cliente del lote, RFC, título del CFDI, etiquetas sin valor, concepto real y confidencialidad contra el espejo), sin modelo (`worker/auditor/forma.py`). La geometría de la página (texto o imagen fuera de la hoja, textos encimados, logo de otro proveedor contra los logos fuente del cliente en `<cliente>/_LOGOS` de Drive) en `worker/auditor/geometria.py`. | Se edita el código y se reconstruye la imagen. |
 | **Perfil** | Lo que viene de los catálogos y skills de auditoría: puntos, reglas, exclusiones, instrucciones para Claude, fuentes extra y formato del Excel. | Se edita un `.yaml`, se valida y se publica. **No hace falta reconstruir la imagen.** |
 
 Cada perfil tiene `id` y `version` (p. ej. `general@2026-10-15`). Al encolar un
@@ -26,7 +26,8 @@ el Excel dice en la hoja INFO con qué perfil se auditó.
    | Un punto que se retira | `puntos: {N: {retirado: true}}` | — |
    | Un dato de contraste nuevo por folio (otra gobernanza, una lista) | `fuentes:` + `requiere_fuente:` en los puntos | Lo que mida el texto agregado |
    | Cambio del formato del Excel | `formato:` / `grupos:` | — |
-   | Una regla que el Motor ya hace bien | nada: la capa 1 ya la cubre | — |
+   | Un punto de forma o aritmética (Bloques 1 y 2) o un cruce exacto contra la Gobernanza | `worker/auditor/forma.py` (código) | Cero |
+   | Un punto que se mide en la página (márgenes, encimados, logo) | `worker/auditor/geometria.py` (código) | Cero |
 
    Regla del catálogo: **lo determinista lo hace código**. Si un error se puede
    detectar con un patrón, va a `reglas:` aunque también se le pueda pedir al modelo.
@@ -98,6 +99,14 @@ qué versión usará cada cliente.
 `general-con-capturas` es el mismo mecanismo aplicado a un auditor: hereda todo y
 solo cambia el formato a capturas insertadas.
 
+`general-escalamiento` (prueba) hereda de `general-con-capturas` y audita con dos
+modelos. Un modelo rápido revisa todos los folios y califica su confianza en cada
+hallazgo. Un modelo profundo da la segunda opinión, con lo que propuso el rápido,
+solo en los folios con hallazgos de confianza no alta, con hallazgos en los
+`puntos_dificiles` o en la `muestra_control`. Lo que decide el profundo reemplaza
+lo del rápido en esos folios. Cada hallazgo guarda qué modelo lo decidió, y en
+`resultados/<lote>/<versión>/capa2/.../escalamiento/` queda por qué subió cada folio.
+
 ## Clientes nuevos
 
 Después de agregar un cliente en `terraform.tfvars` y correr `terraform apply`:
@@ -132,4 +141,5 @@ FALSOS POSITIVOS.
 - «Sin fotografías» del espejo vs. pto 20.
 - Leyenda «imagen generada por modelo»: la regla está desactivada hasta saber si es
   hallazgo su presencia o su ausencia.
-- Equivalencias de los puntos 36 a 42 del Motor (`equivalencias_motor`).
+- Equivalencias de los puntos 36 a 42 del Motor (`equivalencias_motor`): solo aplican con `usar_motor: true`.
+- Puntos 6, 7 (firmas) y 13 (formato justificado): el QA determinista no los evalúa.
